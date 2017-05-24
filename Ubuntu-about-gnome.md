@@ -6,3 +6,8 @@ sudo apt-get update
 sudo apt-get install gnome-shell
 sudo apt-get install ubuntu-gnome-desktop
 ```
+## How to install gnome theme
+```
+sudo apt-get install gnome-tweak-tool
+
+```
