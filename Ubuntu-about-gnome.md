@@ -15,3 +15,5 @@ sudo apt-get update
 sudo apt-get install arc-theme 
 
 ```
+http://blog.csdn.net/niushuai666/article/details/7410877
+http://www.oschina.net/news/77472/10-gnome-shell-extensions-should-be-using
