@@ -1,4 +1,4 @@
-# 生命周期分析
+# WifiSettings生命周期分析
 ## onCreate
 ```
 @Override
@@ -169,7 +169,7 @@ mWifiTracker =new WifiTracker(getActivity(), this, mBgThread.getLooper(), true, 
 mWifiTracker.startTracking();
 ```
 
-# 重要回调方法
+# WifiSettings重要回调方法
 ## WifiTracker.WifiListener
 ```
 //重要的是onAccessPointsChanged和onWifiStateChanged方法，这两个方法的回调会更新UI
@@ -283,8 +283,10 @@ public void onAccessPointsChanged() {
                     preference.refresh();
                 }
             }
+            //移除缓存的Preference
             removeCachedPrefs(getPreferenceScreen());
             if (!hasAvailableAccessPoints) {
+                //没有可用的Wifi热点则添加一个提示的Prefernce
                 setProgressBarVisible(true);
                 Preference pref = new Preference(getContext()) {
                     @Override
@@ -299,9 +301,11 @@ public void onAccessPointsChanged() {
                 pref.setOrder(0);
                 pref.setKey(PREF_KEY_EMPTY_WIFI_LIST);
                 getPreferenceScreen().addPreference(pref);
+                //添加“添加网络”的Preference
                 mAddPreference.setOrder(1);
                 getPreferenceScreen().addPreference(mAddPreference);
             } else {
+                //添加网络的Preference
                 mAddPreference.setOrder(index++);
                 getPreferenceScreen().addPreference(mAddPreference);
                 setProgressBarVisible(false);
@@ -312,16 +316,19 @@ public void onAccessPointsChanged() {
             break;
 
         case WifiManager.WIFI_STATE_ENABLING:
+            //正在打开Wifi
             getPreferenceScreen().removeAll();
             setProgressBarVisible(true);
             break;
 
         case WifiManager.WIFI_STATE_DISABLING:
+            //正在关闭wifi
             addMessagePreference(R.string.wifi_stopping);
             setProgressBarVisible(true);
             break;
 
         case WifiManager.WIFI_STATE_DISABLED:
+            //Wifi已关闭, 添加空界面
             setOffMessage();
             setProgressBarVisible(false);
             if (mScanMenuItem != null) {
@@ -331,4 +338,402 @@ public void onAccessPointsChanged() {
     }
 }
 ```
+
+```
+//点击Preference
+@Override
+public boolean onPreferenceTreeClick(Preference preference) {
+    if (preference instanceof LongPressAccessPointPreference) {
+        mSelectedAccessPoint = ((LongPressAccessPointPreference) preference).getAccessPoint();
+        if (mSelectedAccessPoint == null) {
+            return false;
+        }
+        /** Bypass dialog for unsecured, unsaved, and inactive networks */
+        if (mSelectedAccessPoint.getSecurity() == AccessPoint.SECURITY_NONE &&
+                !mSelectedAccessPoint.isSaved() && !mSelectedAccessPoint.isActive()) {
+            //如果是安全性为无的热点，即公共热点时直接连接
+            mSelectedAccessPoint.generateOpenNetworkConfig();
+            connect(mSelectedAccessPoint.getConfig());
+        } else if (mSelectedAccessPoint.isSaved()) {
+            //已保存的网络则显示连接的dialog
+            showDialog(mSelectedAccessPoint, WifiConfigUiBase.MODE_VIEW);
+        } else {
+            //其他普通则需要输入密码
+            showDialog(mSelectedAccessPoint, WifiConfigUiBase.MODE_CONNECT);
+        }
+    } else if (preference == mAddPreference) {
+        onAddNetworkPressed();
+    } else {
+        return super.onPreferenceTreeClick(preference);
+    }
+    return true;
+}
+```
+```
+//长按Preference
+@Override
+public void onCreateContextMenu(ContextMenu menu, View view, ContextMenuInfo info) {
+    Preference preference = (Preference) view.getTag();
+    
+    if (preference instanceof LongPressAccessPointPreference) {
+        mSelectedAccessPoint =
+                ((LongPressAccessPointPreference) preference).getAccessPoint();
+        //设置dialog的title
+        menu.setHeaderTitle(mSelectedAccessPoint.getSsid());
+        //如果是可连接的，则添加连接的项
+        if (mSelectedAccessPoint.isConnectable()) {
+            menu.add(Menu.NONE, MENU_ID_CONNECT, 0, R.string.wifi_menu_connect);
+        }
+
+        WifiConfiguration config = mSelectedAccessPoint.getConfig();
+        // Some configs are ineditable
+        if (isEditabilityLockedDown(getActivity(), config)) {
+            return;
+        }
+        //判断是否是已保存的网络，或者是之前短暂连接过的网络，添加取消保存项
+        if (mSelectedAccessPoint.isSaved() || mSelectedAccessPoint.isEphemeral()) {
+            // Allow forgetting a network if either the network is saved or ephemerally
+            // connected. (In the latter case, "forget" blacklists the network so it won't
+            // be used again, ephemerally).
+            menu.add(Menu.NONE, MENU_ID_FORGET, 0, R.string.wifi_menu_forget);
+        }
+        //如果是已保存的网络，添加修改网络项
+        if (mSelectedAccessPoint.isSaved()) {
+            menu.add(Menu.NONE, MENU_ID_MODIFY, 0, R.string.wifi_menu_modify);
+            NfcAdapter nfcAdapter = NfcAdapter.getDefaultAdapter(getActivity());
+            if (nfcAdapter != null && nfcAdapter.isEnabled() &&
+                    mSelectedAccessPoint.getSecurity() != AccessPoint.SECURITY_NONE) {
+                // Only allow writing of NFC tags for password-protected networks.
+                menu.add(Menu.NONE, MENU_ID_WRITE_NFC, 0, R.string.wifi_menu_write_to_nfc);
+            }
+        }
+    }
+}
+```
+
+# Wifi连接过程的
+涉及的类
+1. WifiSettings.java,主界面
+2. WifiDialog.java, 连接的Dialog
+3. WifiConfigController.java, Dialog界面显示管理类
+## 1. 从点击Preference到显示dialog
+如回调方法onPreferenceTreeClick方法中，showDialog(mSelectedAccessPoint, WifiConfigUiBase.MODE_CONNECT);
+这个方法就是显示dialog的
+```
+//WifiSettings.java
+private void showDialog(AccessPoint accessPoint, int dialogMode) {
+    //访客模式下要经过主人同意
+    if (accessPoint != null) {
+        WifiConfiguration config = accessPoint.getConfig();
+        if (isEditabilityLockedDown(getActivity(), config) && accessPoint.isActive()) {
+            RestrictedLockUtils.sendShowAdminSupportDetailsIntent(getActivity(),
+                    RestrictedLockUtils.getDeviceOwner(getActivity()));
+            return;
+        }
+    }
+
+    if (mDialog != null) {
+        removeDialog(WIFI_DIALOG_ID);
+        mDialog = null;
+    }
+    //进行赋值
+    // Save the access point and edit mode
+    mDlgAccessPoint = accessPoint;
+    mDialogMode = dialogMode;
+    //调用基类的showDialog方法，最后会回调子类的onCreateDialog
+    showDialog(WIFI_DIALOG_ID);
+}
+```
+```
+//WifiSettings.java
+@Override
+public Dialog onCreateDialog(int dialogId) {
+    switch (dialogId) {
+        case WIFI_DIALOG_ID:
+            AccessPoint ap = mDlgAccessPoint; // For manual launch
+            //转屏重新获取dialog
+            if (ap == null) { // For re-launch from saved state
+                if (mAccessPointSavedState != null) {
+                    ap = new AccessPoint(getActivity(), mAccessPointSavedState);
+                    // For repeated orientation changes
+                    mDlgAccessPoint = ap;
+                    // Reset the saved access point data
+                    mAccessPointSavedState = null;
+                }
+            }
+            //获取选中的dialog,如果没有则被认为是添加网络
+            // If it's null, fine, it's for Add Network
+            mSelectedAccessPoint = ap;
+            //创建dialog，并会在基类中调用show方法
+            //params1: Context
+            //params2: WifiDialogListener, 用来回调底部按钮POSITIVE, CANCELM, NEUTRAL的点击事件
+            //params3: AccessPoint, 热点信息的类
+            //params4: 显示的模式， WifiConfigUiBase.MODE_CONNECT
+            //params5: 是否隐藏Dialog的POSITIVE按钮
+            mDialog = new WifiDialog(getActivity(), this, ap, mDialogMode,
+                    /* no hide submit/connect */ false);
+            return mDialog;
+        //以下没用过，暂时可以不看
+        case WPS_PBC_DIALOG_ID:
+            return new WpsDialog(getActivity(), WpsInfo.PBC);
+        case WPS_PIN_DIALOG_ID:
+            return new WpsDialog(getActivity(), WpsInfo.DISPLAY);
+        case WRITE_NFC_DIALOG_ID:
+            if (mSelectedAccessPoint != null) {
+                mWifiToNfcDialog = new WriteWifiConfigToNfcDialog(
+                        getActivity(), mSelectedAccessPoint.getConfig().networkId,
+                        mSelectedAccessPoint.getSecurity(),
+                        mWifiManager);
+            } else if (mWifiNfcDialogSavedState != null) {
+                mWifiToNfcDialog = new WriteWifiConfigToNfcDialog(
+                        getActivity(), mWifiNfcDialogSavedState, mWifiManager);
+            }
+
+            return mWifiToNfcDialog;
+    }
+    return super.onCreateDialog(dialogId);
+}
+```
+
+```
+//WifiDialog.java
+//初始化界面
+public WifiDialog(Context context, WifiDialogListener listener, AccessPoint accessPoint,
+        int mode, boolean hideSubmitButton) {
+    this(context, listener, accessPoint, mode);
+    mHideSubmitButton = hideSubmitButton;
+}
+
+public WifiDialog(Context context, WifiDialogListener listener, AccessPoint accessPoint,
+        int mode) {
+    super(context);
+    //Dialog的模式
+    mMode = mode;
+    //监听方法，连接、取消保存的回调借口
+    mListener = listener;
+    //AccessPoint,存储了Wifi的信息
+    mAccessPoint = accessPoint;
+    mHideSubmitButton = false;
+}
+
+@Override
+protected void onCreate(Bundle savedInstanceState) {
+    mView = getLayoutInflater().inflate(R.layout.wifi_dialog, null);
+    setView(mView);
+    setInverseBackgroundForced(true);
+    //初始化WifiConfigController类，这个是管理界面显示哪些的类
+    //params1: WifiConfigUiBase接口
+    //params2: 要显示的View
+    //params3: AccessPoint, 热点的信息
+    //params4: 显示的模式, WifiConfigUiBase.MODE_CONNECT
+    mController = new WifiConfigController(this, mView, mAccessPoint, mMode);
+    super.onCreate(savedInstanceState);
+
+    //显示或隐藏提交的类
+    if (mHideSubmitButton) {
+        mController.hideSubmitButton();
+    } else {
+        /* During creation, the submit button can be unavailable to determine
+            * visibility. Right after creation, update button visibility */
+        mController.enableSubmitIfAppropriate();
+    }
+
+    if (mAccessPoint == null) {
+        mController.hideForgetButton();
+    }
+}
+```
+
+```
+//WifiConfigController.java
+public WifiConfigController(WifiConfigUiBase parent, View view, AccessPoint accessPoint,
+        int mode) {
+    mConfigUi = parent;
+
+    mView = view;
+    mAccessPoint = accessPoint;
+    //Wifi的安全行，AccessPoint.SECURITY_NONE
+    mAccessPointSecurity = (accessPoint == null) ? AccessPoint.SECURITY_NONE :
+            accessPoint.getSecurity();
+    mMode = mode;
+
+    mTextViewChangedHandler = new Handler();
+    mContext = mConfigUi.getContext();
+    final Resources res = mContext.getResources();
+
+    mLevels = res.getStringArray(R.array.wifi_signal);
+    //阶段二密码的Adapter
+    mPhase2PeapAdapter = new ArrayAdapter<String>(
+        mContext, android.R.layout.simple_spinner_item,
+        res.getStringArray(R.array.wifi_peap_phase2_entries));
+    mPhase2PeapAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+
+    mPhase2FullAdapter = new ArrayAdapter<String>(
+            mContext, android.R.layout.simple_spinner_item,
+            res.getStringArray(R.array.wifi_phase2_entries));
+    mPhase2FullAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+
+    mUnspecifiedCertString = mContext.getString(R.string.wifi_unspecified);
+    mMultipleCertSetString = mContext.getString(R.string.wifi_multiple_cert_added);
+    mUseSystemCertsString = mContext.getString(R.string.wifi_use_system_certs);
+    mDoNotProvideEapUserCertString =
+        mContext.getString(R.string.wifi_do_not_provide_eap_user_cert);
+    mDoNotValidateEapServerString =
+        mContext.getString(R.string.wifi_do_not_validate_eap_server);
+    //Ip设置下拉列表
+    mIpSettingsSpinner = (Spinner) mView.findViewById(R.id.ip_settings);
+    mIpSettingsSpinner.setOnItemSelectedListener(this);
+    //代理设置下拉列表
+    mProxySettingsSpinner = (Spinner) mView.findViewById(R.id.proxy_settings);
+    mProxySettingsSpinner.setOnItemSelectedListener(this);
+    mSharedCheckBox = (CheckBox) mView.findViewById(R.id.shared);
+
+    if (mAccessPoint == null) { // new network
+        //添加网络显示的界面
+        mConfigUi.setTitle(R.string.wifi_add_network);
+
+        mSsidView = (TextView) mView.findViewById(R.id.ssid);
+        mSsidView.addTextChangedListener(this);
+        mSecuritySpinner = ((Spinner) mView.findViewById(R.id.security));
+        mSecuritySpinner.setOnItemSelectedListener(this);
+        mView.findViewById(R.id.type).setVisibility(View.VISIBLE);
+
+        showIpConfigFields();
+        showProxyFields();
+        mView.findViewById(R.id.wifi_advanced_toggle).setVisibility(View.VISIBLE);
+        ((CheckBox) mView.findViewById(R.id.wifi_advanced_togglebox))
+                .setOnCheckedChangeListener(this);
+
+        mConfigUi.setSubmitButton(res.getString(R.string.wifi_save));
+    } else {
+        mConfigUi.setTitle(mAccessPoint.getSsid());
+
+        ViewGroup group = (ViewGroup) mView.findViewById(R.id.info);
+
+        boolean showAdvancedFields = false;
+        if (mAccessPoint.isSaved()) {
+            //以保存的网络显示网络的信息，
+            WifiConfiguration config = mAccessPoint.getConfig();
+            if (config.getIpAssignment() == IpAssignment.STATIC) {
+                mIpSettingsSpinner.setSelection(STATIC_IP);
+                showAdvancedFields = true;
+                // Display IP address.
+                StaticIpConfiguration staticConfig = config.getStaticIpConfiguration();
+                if (staticConfig != null && staticConfig.ipAddress != null) {
+                    addRow(group, R.string.wifi_ip_address,
+                            staticConfig.ipAddress.getAddress().getHostAddress());
+                }
+            } else {
+                mIpSettingsSpinner.setSelection(DHCP);
+            }
+
+            mSharedCheckBox.setEnabled(config.shared);
+            if (!config.shared) {
+                showAdvancedFields = true;
+            }
+
+            if (config.getProxySettings() == ProxySettings.STATIC) {
+                mProxySettingsSpinner.setSelection(PROXY_STATIC);
+                showAdvancedFields = true;
+            } else if (config.getProxySettings() == ProxySettings.PAC) {
+                mProxySettingsSpinner.setSelection(PROXY_PAC);
+                showAdvancedFields = true;
+            } else {
+                mProxySettingsSpinner.setSelection(PROXY_NONE);
+            }
+            if (config != null && config.isPasspoint()) {
+                addRow(group, R.string.passpoint_label,
+                        String.format(mContext.getString(R.string.passpoint_content),
+                        config.providerFriendlyName));
+            }
+        }
+
+        if ((!mAccessPoint.isSaved() && !mAccessPoint.isActive())
+                || mMode != WifiConfigUiBase.MODE_VIEW) {
+            showSecurityFields();
+            showIpConfigFields();
+            showProxyFields();
+            final CheckBox advancedTogglebox =
+                    (CheckBox) mView.findViewById(R.id.wifi_advanced_togglebox);
+            mView.findViewById(R.id.wifi_advanced_toggle).setVisibility(View.VISIBLE);
+            advancedTogglebox.setOnCheckedChangeListener(this);
+            advancedTogglebox.setChecked(showAdvancedFields);
+            mView.findViewById(R.id.wifi_advanced_fields)
+                    .setVisibility(showAdvancedFields ? View.VISIBLE : View.GONE);
+        }
+
+        if (mMode == WifiConfigUiBase.MODE_MODIFY) {
+            mConfigUi.setSubmitButton(res.getString(R.string.wifi_save));
+        } else if (mMode == WifiConfigUiBase.MODE_CONNECT) {
+            mConfigUi.setSubmitButton(res.getString(R.string.wifi_connect));
+        } else {
+            final DetailedState state = mAccessPoint.getDetailedState();
+            final String signalLevel = getSignalString();
+
+            if (state == null && signalLevel != null) {
+                mConfigUi.setSubmitButton(res.getString(R.string.wifi_connect));
+            } else {
+                if (state != null) {
+                    boolean isEphemeral = mAccessPoint.isEphemeral();
+                    WifiConfiguration config = mAccessPoint.getConfig();
+                    String providerFriendlyName = null;
+                    if (config != null && config.isPasspoint()) {
+                        providerFriendlyName = config.providerFriendlyName;
+                    }
+                    String summary = AccessPoint.getSummary(
+                            mConfigUi.getContext(), state, isEphemeral, providerFriendlyName);
+                    addRow(group, R.string.wifi_status, summary);
+                }
+
+                if (signalLevel != null) {
+                    addRow(group, R.string.wifi_signal, signalLevel);
+                }
+
+                WifiInfo info = mAccessPoint.getInfo();
+                if (info != null && info.getLinkSpeed() != -1) {
+                    addRow(group, R.string.wifi_speed, String.format(
+                            res.getString(R.string.link_speed), info.getLinkSpeed()));
+                }
+
+                if (info != null && info.getFrequency() != -1) {
+                    final int frequency = info.getFrequency();
+                    String band = null;
+
+                    if (frequency >= AccessPoint.LOWER_FREQ_24GHZ
+                            && frequency < AccessPoint.HIGHER_FREQ_24GHZ) {
+                        band = res.getString(R.string.wifi_band_24ghz);
+                    } else if (frequency >= AccessPoint.LOWER_FREQ_5GHZ
+                            && frequency < AccessPoint.HIGHER_FREQ_5GHZ) {
+                        band = res.getString(R.string.wifi_band_5ghz);
+                    } else {
+                        Log.e(TAG, "Unexpected frequency " + frequency);
+                    }
+                    if (band != null) {
+                        addRow(group, R.string.wifi_frequency, band);
+                    }
+                }
+
+                addRow(group, R.string.wifi_security, mAccessPoint.getSecurityString(false));
+                mView.findViewById(R.id.ip_fields).setVisibility(View.GONE);
+            }
+            if (mAccessPoint.isSaved() || mAccessPoint.isActive()) {
+                mConfigUi.setForgetButton(res.getString(R.string.wifi_forget));
+            }
+        }
+    }
+
+    final UserManager userManager =
+            (UserManager) mContext.getSystemService(Context.USER_SERVICE);
+    if (!userManager.isSplitSystemUser()) {
+        mSharedCheckBox.setVisibility(View.GONE);
+    }
+
+    mConfigUi.setCancelButton(res.getString(R.string.wifi_cancel));
+    if (mConfigUi.getSubmitButton() != null) {
+        enableSubmitIfAppropriate();
+    }
+}
+```
+
+
 
